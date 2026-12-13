@@ -57,14 +57,18 @@ async function loadCatalog(){const rows=check(await client.from('products').sele
 async function loadOwned(){if(!user)return;const owner=user.id;const rows=check(await client.from('entitlements').select('product_id').eq('user_id',owner).eq('is_test',true));if(user?.id!==owner)return;ownedIds=new Set(rows.map(r=>r.product_id));$('ownedlist').textContent=rows.length?rows.map(r=>catalog.find(p=>p.id===r.product_id)?.name||r.product_id).join(' / ')+' (테스트 구매)':'구매한 상품 없음';for(const o of $('productselect').options){const p=catalog.find(p=>p.id===o.value);o.textContent=p.name+' · '+p.price.toLocaleString()+'원'+(ownedIds.has(p.id)?' (구매 완료)':'');} }
 const originalDownload=$('download').onclick;$('download').onclick=async()=>{try{if(!user)throw Error('로그인이 필요합니다.');await loadOwned();if(!ownedIds.has(productIds[current]))throw Error('상품 구매 후 다운로드할 수 있습니다.');originalDownload();}catch(e){$('status').textContent=koreanError(e.message);}};
 const paymsg=t=>$('paymsg').textContent=t;
+const recovery=document.createElement('button');recovery.type='button';recovery.className='secondary';recovery.textContent='결제 승인 다시 확인';recovery.hidden=true;$('paymsg').after(recovery);recovery.style.display='none';
+function showRecovery(show){recovery.hidden=!show;recovery.style.display=show?'inline-block':'none';}
+function paymentError(code,message){const known={PAY_PROCESS_CANCELED:'결제가 취소되었습니다.',PAY_PROCESS_ABORTED:'결제 인증이 중단되었습니다.',REJECT_CARD_COMPANY:'카드사에서 결제를 거절했습니다.',USER_CANCEL:'결제가 취소되었습니다.'};return (known[code]||koreanError(message||'결제 상태를 확인해주세요.'))+(code?' (오류 코드: '+code+')':'');}
+
 async function callPayment(name,body){const session=check(await client.auth.getSession()).session;if(!session)throw Error('먼저 로그인하세요.');const r=await client.functions.invoke(name,{body,headers:{Authorization:'Bearer '+session.access_token}});if(r.error){let detail;try{detail=await r.error.context.json()}catch{}throw Error(detail?.error||r.error.message)}return r.data;}
 async function listOrders(){if(!user)return;const owner=user.id;const rows=check(await client.from('orders').select('order_id,order_name,amount,status,created_at,is_test').eq('user_id',owner).order('created_at',{ascending:false}).limit(100));const hidden=check(await client.from('hidden_orders').select('order_id').eq('user_id',owner));const ids=new Set(hidden.map(x=>x.order_id));if(user?.id!==owner)return;const list=$('orderslist');list.replaceChildren();for(const r of rows){if(r.status!=='paid'&&ids.has(r.order_id))continue;const p=document.createElement('div');p.className='order-history-row';const info=document.createElement('div');const title=document.createElement('strong');title.textContent=r.order_name;const detail=document.createElement('small');detail.textContent=`${r.amount.toLocaleString()}원 · ${({paid:'결제 완료',pending:'승인 대기',failed:'결제 실패',cancelled:'취소'})[r.status]||r.status}${r.is_test?' (테스트)':''}`;info.append(title,detail);p.append(info);if(['pending','failed','cancelled'].includes(r.status)){const btn=document.createElement('button');btn.type='button';btn.className='secondary order-hide';btn.textContent='×';btn.title='목록에서 숨기기';btn.setAttribute('aria-label',r.order_name+' 목록에서 숨기기');btn.onclick=async()=>{if(!confirm('이 주문을 목록에서 숨길까요? 결제 취소나 환불은 아닙니다.'))return;btn.disabled=true;try{const result=await client.from('hidden_orders').insert({user_id:owner,order_id:r.order_id});if(result.error&&result.error.code!=='23505')throw result.error;await listOrders();}catch(e){paymsg(koreanError(e.message));btn.disabled=false;}};p.append(btn);}list.append(p);}if(!list.children.length)list.textContent='표시할 주문 내역 없음';}
 $('ordersrefresh').onclick=()=>Promise.all([listOrders(),loadOwned()]).catch(e=>paymsg(koreanError(e.message)));
-let paymentGeneration=0, requesting=false;
-function resetPayment(){paymentGeneration++;$('paymentmethods').replaceChildren();$('paymentagreement').replaceChildren();$('paymentpanel').style.display='none';$('paymentpanel').hidden=true;$('payconfirm').onclick=null;$('payconfirm').disabled=true;paymsg('상품을 선택하고 테스트 결제 버튼을 눌러주세요.');if(!payBusy&&!requesting)$('paytest').disabled=false;}
+let paymentGeneration=0, requesting=false, confirming=false, approvalPending=new URLSearchParams(location.search).get('payment')==='success';
+function resetPayment(){paymentGeneration++;$('paymentmethods').replaceChildren();$('paymentagreement').replaceChildren();$('paymentpanel').style.display='none';$('paymentpanel').hidden=true;$('payconfirm').onclick=null;$('payconfirm').disabled=true;paymsg('상품을 선택하고 테스트 결제 버튼을 눌러주세요.');if(!payBusy&&!requesting&&!approvalPending)$('paytest').disabled=false;}
 $('productselect').addEventListener('change',resetPayment);$('productselect').addEventListener('input',resetPayment);
 $('paytest').onclick=async()=>{
- if(!user||payBusy||requesting||confirming)return;
+ if(!user||payBusy||requesting||confirming||approvalPending)return;
  const owner=user.id, productId=$('productselect').value, product=catalog.find(p=>p.id===productId);
  resetPayment();const generation=paymentGeneration;payBusy=true;$('paytest').disabled=true;
  const valid=()=>user?.id===owner&&generation===paymentGeneration&&$('productselect').value===productId;
@@ -81,11 +85,28 @@ $('paytest').onclick=async()=>{
   await widgets.renderPaymentMethods({selector:'#'+methods.id,variantKey:'DEFAULT'});if(!valid())return;
   await widgets.renderAgreement({selector:'#'+agreement.id,variantKey:'AGREEMENT'});if(!valid())return;
   $('payconfirm').textContent=order.orderName+' · '+order.amount.toLocaleString()+'원 테스트 결제 진행';$('payconfirm').disabled=false;
-  $('payconfirm').onclick=async()=>{if(!valid()||requesting){resetPayment();return;}requesting=true;$('payconfirm').disabled=true;$('paytest').disabled=true;$('productselect').disabled=true;try{await widgets.requestPayment({orderId:order.orderId,orderName:order.orderName,successUrl:redirect+'?payment=success',failUrl:redirect+'?payment=fail'});}catch(e){paymsg(koreanError(e.message)); }finally{requesting=false;$('productselect').disabled=false;$('paytest').disabled=false;if(valid())$('payconfirm').disabled=false;}};
+  $('payconfirm').onclick=async()=>{if(!valid()||requesting||confirming||approvalPending)return;requesting=true;$('payconfirm').disabled=true;$('paytest').disabled=true;$('productselect').disabled=true;try{await widgets.requestPayment({orderId:order.orderId,orderName:order.orderName,successUrl:redirect+'?payment=success',failUrl:redirect+'?payment=fail'});}catch(e){paymsg(paymentError(e.code,e.message)+' 결제 내역을 확인한 후 다시 시도해주세요.'); }finally{requesting=false;$('productselect').disabled=false;$('paytest').disabled=false;if(valid())$('payconfirm').disabled=false;}};
  }catch(e){if(valid()){resetPayment();paymsg(koreanError(e.message)||'결제창 실행 실패');}}finally{payBusy=false;if(!requesting&&!confirming)$('paytest').disabled=false;}
 };
-const payParams=new URLSearchParams(location.search);let confirming=false;
-async function handlePaymentReturn(){if(confirming||!user||requested)return;const mode=payParams.get('payment');if(mode==='fail'){history.replaceState(null,'',redirect);paymsg('테스트 결제가 취소되었거나 실패했습니다.');return}if(mode!=='success')return;confirming=true;$('paytest').disabled=true;try{const result=await callPayment('confirm-payment',{paymentKey:payParams.get('paymentKey'),orderId:payParams.get('orderId'),amount:Number(payParams.get('amount'))});if(!result.success||!result.test)throw Error('승인 결과 확인 필요');paymsg('테스트 결제 승인 완료! 실제 청구 없음.');history.replaceState(null,'',redirect);await listOrders();await loadOwned();confirming=false}catch(e){paymsg('승인 확인 필요: '+koreanError(e.message)+' — 재결제하지 마세요.');return}finally{$('paytest').disabled=confirming}}
+
+recovery.onclick=()=>handlePaymentReturn();
+async function handlePaymentReturn(){
+ if(confirming||!user||requested)return;
+ const params=new URLSearchParams(location.search),mode=params.get('payment');
+ if(mode==='fail'){history.replaceState(null,'',redirect);paymsg(paymentError(params.get('code'),params.get('message'))+' 결제 내역을 확인한 후 다시 시도해주세요.');return;}
+ if(mode!=='success')return;
+ approvalPending=true;confirming=true;showRecovery(false);$('paytest').disabled=true;$('payconfirm').disabled=true;
+ const owner=user.id, paymentKey=params.get('paymentKey'),orderId=params.get('orderId'),amount=Number(params.get('amount'));
+ try{
+  if(!paymentKey||!orderId||!Number.isSafeInteger(amount)||amount<=0)throw Error('결제 복귀 정보가 올바르지 않습니다. 고객센터에 문의해주세요.');
+  const result=await callPayment('confirm-payment',{paymentKey,orderId,amount});
+  if(!result.success||!result.test)throw Error('승인 결과 확인 필요');
+  if(user?.id!==owner)throw Error('결제한 계정으로 다시 로그인해주세요.');
+  approvalPending=false;history.replaceState(null,'',redirect);paymsg('테스트 결제 승인 완료! 실제 청구 없음.');
+  try{await Promise.all([listOrders(),loadOwned()]);}catch{paymsg('승인 완료. 구매 내역 새로고침을 눌러주세요.');}
+ }catch(e){paymsg('승인 확인 필요: '+koreanError(e.message)+' — 재결제하지 말고 승인 다시 확인을 눌러주세요.');showRecovery(true);}
+ finally{confirming=false;$('paytest').disabled=approvalPending;}
+}
 client.auth.onAuthStateChange((event,session)=>{if(session?.user)setTimeout(()=>{loadCatalog().then(loadOwned).catch(e=>paymsg(koreanError(e.message)));listOrders().catch(e=>paymsg(koreanError(e.message)));handlePaymentReturn()},0);else { $('orderslist').replaceChildren();$('ownedlist').replaceChildren();ownedIds.clear();resetPayment();$('paymentpanel').hidden=true;$('payconfirm').onclick=null;if(widgetsActive)location.reload(); }});
 
 </script></html>
